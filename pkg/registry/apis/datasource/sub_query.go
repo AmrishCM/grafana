@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	grpccodes "google.golang.org/grpc/codes"
@@ -139,8 +140,11 @@ func (r *subQueryREST) Connect(ctx context.Context, name string, opts runtime.Ob
 				return
 			}
 
+			chunkCtx, cancelChunk := withChunkedTimeoutMargin(callCtx)
+			defer cancelChunk()
+
 			cw := chunked.NewChunkedHTTPWriter(w)
-			if err = r.builder.client.QueryChunkedData(callCtx, &backend.QueryChunkedDataRequest{
+			if err = r.builder.client.QueryChunkedData(chunkCtx, &backend.QueryChunkedDataRequest{
 				Queries:       queries,
 				PluginContext: pluginCtx,
 				Headers:       map[string]string{},
@@ -152,14 +156,14 @@ func (r *subQueryREST) Connect(ctx context.Context, name string, opts runtime.Ob
 				if cw.Started() {
 					// HTTP 200 and text/jsonl headers have already been committed; write a compact
 					// single-line Kubernetes Status record so readers always discard partial frames.
-					_ = cw.WriteJSONLine(chunkedErrorStatus(callCtx, err))
+					_ = cw.WriteJSONLine(chunkedErrorStatus(chunkCtx, err))
 					return
 				}
 
 				// Unify chunked request timeouts to 504 Timeout both pre-stream and mid-stream.
-				if isChunkedDeadlineExceeded(callCtx, err) {
+				if isChunkedDeadlineExceeded(chunkCtx, err) {
 					w.Header().Del("Content-Type")
-					responder.Error(&k8serrors.StatusError{ErrStatus: *chunkedErrorStatus(callCtx, err)})
+					responder.Error(&k8serrors.StatusError{ErrStatus: *chunkedErrorStatus(chunkCtx, err)})
 					return
 				}
 
@@ -171,7 +175,7 @@ func (r *subQueryREST) Connect(ctx context.Context, name string, opts runtime.Ob
 				}
 
 				w.Header().Del("Content-Type")
-				responder.Error(&k8serrors.StatusError{ErrStatus: *chunkedErrorStatus(callCtx, err)})
+				responder.Error(&k8serrors.StatusError{ErrStatus: *chunkedErrorStatus(chunkCtx, err)})
 			}
 			return
 		}
@@ -273,6 +277,25 @@ func writeChunkedDownstreamErrors(ctx context.Context, w backend.ChunkedDataWrit
 	for _, refID := range uniqueRefIDs(queries) {
 		_ = w.WriteError(ctx, refID, dataResponse.Status, queryErr)
 	}
+}
+
+// chunkedTimeoutMargin is the most time that a chunked query stops before the request deadline.
+const chunkedTimeoutMargin = 500 * time.Millisecond
+
+// withChunkedTimeoutMargin ends the plugin query a little before the request deadline. At the
+// deadline, the apiserver timeout filter drops all later writes and aborts the stream, so the
+// trailing 504 Status line must be written before then. The margin is at most a tenth of the
+// remaining time, so a short deadline keeps most of its time.
+func withChunkedTimeoutMargin(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx, func() {}
+	}
+	margin := min(chunkedTimeoutMargin, time.Until(deadline)/10)
+	if margin <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithDeadline(ctx, deadline.Add(-margin))
 }
 
 // isChunkedDeadlineExceeded matches any deadline error, including a gRPC DeadlineExceeded on a
