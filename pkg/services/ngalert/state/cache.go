@@ -183,7 +183,14 @@ func expandAnnotationsAndLabels(ctx context.Context, log log.Logger, alertRule *
 	// For now, do nothing with these errors as they are already logged in expand.
 	// In the future, we want to show these errors to the user somehow.
 	labels, _ := expand(ctx, log, alertRule.Title, alertRule.Labels, templateData, externalURL, result.EvaluatedAt)
-	annotations, _ := expand(ctx, log, alertRule.Title, alertRule.Annotations, templateData, externalURL, result.EvaluatedAt)
+
+	// Rebuild templateData to include the expanded rule labels in $labels so that
+	// annotations can reference statically-set rule labels (e.g. environment=production)
+	// when interpolating {{ $labels }}. Rule labels are merged last so they don't
+	// override labels from the evaluation result or extra labels.
+	templateDataWithRuleLabels := template.NewData(mergeLabels(templateData.Labels, labels), result)
+
+	annotations, _ := expand(ctx, log, alertRule.Title, alertRule.Annotations, templateDataWithRuleLabels, externalURL, result.EvaluatedAt)
 	labels = clampExpandedValues(log, labels, "label", maxLabelValueSize, alertRule.Title, alertRule.UID, stateMetrics)
 	annotations = clampExpandedValues(log, annotations, "annotation", maxLabelValueSize, alertRule.Title, alertRule.UID, stateMetrics)
 
